@@ -1,35 +1,48 @@
 /*
-   Description:
-   Use ATOM DTU LoRaWAN to connect to the Gateway by OTAA mode, and implement
-   subscription and publishing messages. Before use, please configure the device
-   information, receiving window, frequency band mask and other information
-   according to the actual connected network. Please install library before
-   compiling:
-    - [UNIT_LoRaWAN](https://github.com/m5stack/UNIT_LoRaWAN)
-    - [M5Atom](https://github.com/m5stack/M5Atom)
-    - [FastLED](https://github.com/FastLED/FastLED)
+   Atom DTU LoRaWAN OTAA example. Enable TX to send one test uplink at startup
+   and then listen for downlinks.
+
+   Install M5-LoRaWAN, M5Atom and FastLED before compiling.
 */
 
-#include "ATOM_DTU_LoRaWAN.h"
+#include <atomic>
 #include "M5Atom.h"
+#include "M5_LoRaWAN.h"
 
-UNIT_LoRaWAN LoRaWAN;
-String response;
+// Check local channel, antenna, power and airtime limits before enabling TX.
+// Check module auto-join separately. This switch only controls the sketch.
+constexpr bool kEnableTx = false;
 
-typedef enum { kError = 0, kConnecting, kConnected, kSending } DTUState_t;
+// Match the RX2 frequency and channel mask to the DTU and network.
+// The RX2 frequency is for downlinks only.
+// K062 (CN470)     505300000 Hz   0400
+// K063 (EU868)     869525000 Hz   0001  (default)
+// K061 (US915)     923300000 Hz   0001
+constexpr char kRx2Hz[]       = "869525000";
+constexpr char kChannelMask[] = "0001";
 
-DTUState_t State = kConnecting;
+// Enter your own OTAA credentials in hexadecimal.
+constexpr char kDevEui[] = "";  // 16 hex digits
+constexpr char kAppEui[] = "";  // 16 hex digits
+constexpr char kAppKey[] = "";  // 32 hex digits
+
+M5_LoRaWAN LoRaWAN;
+bool radioReady = false;
+
+typedef enum { kError = 0, kConnecting, kListening, kSending } DTUState_t;
+
+std::atomic<DTUState_t> State{kConnecting};
 
 void TaskLED(void *pvParameters) {
     while (1) {
-        switch (State) {
+        switch (State.load()) {
             case kError:
                 M5.dis.drawpix(0, 0x00ff00);
                 break;
             case kConnecting:
                 M5.dis.drawpix(0, 0xff0000);
                 break;
-            case kConnected:
+            case kListening:
                 M5.dis.drawpix(0, 0x0000ff);
                 break;
             case kSending:
@@ -39,128 +52,103 @@ void TaskLED(void *pvParameters) {
         for (int i = 100; i > 0; i--) {
             M5.dis.setBrightness(i);
             FastLED.show();
-            vTaskDelay(10 / portTICK_RATE_MS);
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
         for (int i = 0; i < 100; i++) {
             M5.dis.setBrightness(i);
             FastLED.show();
-            vTaskDelay(10 / portTICK_RATE_MS);
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
     }
 }
 
+bool validHex(const char* value, size_t length) {
+    return strlen(value) == length && strspn(value, "0123456789ABCDEFabcdef") == length;
+}
+
+bool configAccepted(int expectedReplies) {
+    String reply = LoRaWAN.waitMsg(1000);
+    if (reply.indexOf("ERR") != -1) return false;
+
+    reply.replace("\r", "");
+    reply += "\n";
+    int start = 0;
+    for (int end = reply.indexOf('\n'); end >= 0; end = reply.indexOf('\n', start)) {
+        if (reply.substring(start, end) == "OK") --expectedReplies;
+        start = end + 1;
+    }
+    return expectedReplies == 0;
+}
+
 void setup() {
     M5.begin(true, true, true);
-    // InIt
-    LoRaWAN.Init(&Serial2, ATOM_DTU_LORAWAN_RX, ATOM_DTU_LORAWAN_TX);
-    // Create LED Task
-    xTaskCreatePinnedToCore(TaskLED, "TaskLED"  // A name just for humans
-                            ,
-                            4096  // This stack size can be checked & adjusted
-                                  // by reading the Stack Highwater
-                            ,
-                            NULL,
-                            1  // Priority, with 3 (configMAX_PRIORITIES - 1)
-                               // being the highest, and 0 being the lowest.
-                            ,
-                            NULL, 0);
+    if (!kEnableTx) {
+        Serial.println("TX disabled. Check local limits before setting kEnableTx to true.");
+        return;
+    }
+    if (!validHex(kDevEui, 16) || !validHex(kAppEui, 16) || !validHex(kAppKey, 32)) {
+        Serial.println("Set valid OTAA credentials before enabling TX.");
+        return;
+    }
 
-    Serial.println("Module Connect.....");
-    while (!LoRaWAN.checkDeviceConnect())
-        ;
-    Serial.println("Module Connected");
-    LoRaWAN.writeCMD("AT+CRESTORE\r\n");
-    // Disable Log Information
-    LoRaWAN.writeCMD("AT+ILOGLVL=0\r\n");
-    // Enable  Log Information
-    // LoRaWAN.writeCMD("AT+ILOGLVL=5\r\n");
-    LoRaWAN.writeCMD("AT+CSAVE\r\n");
-    LoRaWAN.writeCMD("AT+IREBOOT=0\r\n");
-    delay(1000);
-    while (!LoRaWAN.checkDeviceConnect())
-        ;
-
-    Serial.println("Module Config...");
-    LoRaWAN.configOTAA("00bb9da5b97addf1",                  // Device EUI
-                       "0000000000000000",                  // APP EUI
-                       "27dfe264ca33ac1957c005eb48ba4721",  // APP KEY
-                       "2"  // Upload Download Mode
-    );
-
-    response = LoRaWAN.waitMsg(1000);
-    Serial.println(response);
-
-    // Set Class Mode
-    LoRaWAN.setClass("2");
-
-    LoRaWAN.writeCMD("AT+CWORKMODE=2\r\n");
-
-    // LoRaWAN470
-    // LoRaWAN.setRxWindow("505300000");
-
-    // LoRaWAN868
-    LoRaWAN.setRxWindow("869525000");
-
-    // LoRaWAN915
-    // LoRaWAN.setRxWindow("923300000");
-
-    // LoRaWAN470 TX Freq
-    // 486.3
-    // 486.5
-    // 486.7
-    // 486.9
-    // 487.1
-    // 487.3
-    // 487.5
-    // 487.7
-    // MARK 0000 0100 0000 0000 | 0x0400
-    // LoRaWAN.setFreqMask("0400");
-
-    // LoRaWAN868 TX Freq
-    // 868.1 - SF7BW125 to SF12BW125
-    // 868.3 - SF7BW125 to SF12BW125 and SF7BW250
-    // 868.5 - SF7BW125 to SF12BW125
-    // 867.1 - SF7BW125 to SF12BW125
-    // 867.3 - SF7BW125 to SF12BW125
-    // 867.5 - SF7BW125 to SF12BW125
-    // 867.7 - SF7BW125 to SF12BW125
-    // 867.9 - SF7BW125 to SF12BW125
-    // 868.8 - FSK
-    LoRaWAN.setFreqMask("0001");
-
-    // LoRaWAN915 TX Freq
-    // 902.3
-    // 902.5
-    // 902.7
-    // 902.9
-    // 903.1
-    // 903.3
-    // 903.5
-    // 903.7
-    // MARK 0000 0000 0000 0001 | 0x001
-    // LoRaWAN.setFreqMask("0001");
+    LoRaWAN.Init(&Serial2, 19, 22);  // Atom DTU RX and TX pins
+    xTaskCreatePinnedToCore(TaskLED, "TaskLED", 4096, NULL, 1, NULL, 0);
     delay(100);
-    response = LoRaWAN.waitMsg(1000);
-    Serial.println(response);
-    LoRaWAN.startJoin();
-    Serial.println("Start Join.....");
-    while (!LoRaWAN.checkJoinStatus()) {
-        delay(100);
-    };
-    Serial.println("Join success.....");
-    State = kConnected;
+    if (!LoRaWAN.checkDeviceConnect()) {
+        Serial.println("LoRaWAN module unavailable. TX disabled.");
+        State = kError;
+        return;
+    }
+
+    LoRaWAN.writeCMD("AT+ILOGLVL=0\r\n");
+    LoRaWAN.configOTAA(kDevEui, kAppEui, kAppKey, "2");
+    // One log setting and five activation settings.
+    if (!configAccepted(6)) {
+        Serial.println("Activation settings rejected. TX disabled.");
+        State = kError;
+        return;
+    }
+
+    LoRaWAN.setClass("2");
+    LoRaWAN.writeCMD("AT+CWORKMODE=2\r\n");
+    LoRaWAN.setRxWindow(kRx2Hz);
+    LoRaWAN.setFreqMask(kChannelMask);
+
+    // Class, work mode, RX2 window and channel mask.
+    if (!configAccepted(4)) {
+        Serial.println("LoRaWAN configuration failed. TX disabled.");
+        State = kError;
+        return;
+    }
+
+    // Request one join with auto-join disabled.
+    LoRaWAN.writeCMD("AT+CJOIN=1,0,10,1\r\n");
+    String joinReply = LoRaWAN.waitMsg(15000);
+    joinReply.replace("\r", "");
+    joinReply = "\n" + joinReply + "\n";
+    if (joinReply.indexOf("\n+CJOIN:OK\n") == -1 || joinReply.indexOf("ERR") != -1 ||
+        joinReply.indexOf("+CJOIN:FAIL") != -1) {
+        Serial.println("Join failed or timed out. Uplink skipped.");
+        State = kError;
+        return;
+    }
+
+    // One confirmed uplink containing the seven bytes of "M5STACK".
+    State = kSending;
+    LoRaWAN.writeCMD("AT+DTRX=1,1,7,4D35535441434B\r\n");
+    radioReady = true;
 }
 
 void loop() {
-    // send data
-    Serial.println("Sending Data: ");
-    LoRaWAN.sendMsg(1, 15, 7, "4d35535441434b");
-    // receive data
-    response = LoRaWAN.receiveMsg();
+    if (!radioReady) {
+        delay(1000);
+        return;
+    }
+
+    String response = LoRaWAN.receiveMsg();
+    State = kListening;
     if (response != "") {
         Serial.println("Received: ");
         Serial.println(response);
     }
-    delay(3000);
-    State = kSending;
 }
